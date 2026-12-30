@@ -473,3 +473,99 @@ fn capturing_lambda_typechecks() {
         "fn main() -> Int ::\n    let base := 3\n    let f := (x: Int) -> Int => x + base\n    return f(5)\n::\nmain()\n"
     ));
 }
+
+// --- Language ergonomics (Nommo capability report gaps 1-5) ---
+
+#[test]
+fn string_concatenation_type_checks() {
+    assert!(type_ok(
+        "let a := \"x\"\nlet b: String := a + \"y\" + \"z\"\n"
+    ));
+}
+
+#[test]
+fn string_plus_number_is_rejected_with_clear_message() {
+    let msg = type_err("let a := \"x\" + 1\n");
+    assert!(msg.contains("'+' joins two Strings"), "{msg}");
+}
+
+#[test]
+fn arithmetic_on_bool_is_still_rejected() {
+    let msg = type_err("let a := true * 2\n");
+    assert!(msg.contains("Arithmetic expects numbers"), "{msg}");
+}
+
+#[test]
+fn arithmetic_on_dynamic_json_values_type_checks() {
+    assert!(type_ok(
+        "import std::json\n\
+         let c := json.parse(\"{}\")\n\
+         let a := c.d_model * 2\n\
+         let b: Float := c.scale * 0.5\n\
+         let s: String := c.name + \"!\"\n"
+    ));
+}
+
+#[test]
+fn unannotated_function_return_is_usable_in_arithmetic() {
+    assert!(type_ok(
+        "fn twice(x: Int) ::\n    return x * 2\n::fn\nlet y := twice(3) + 1\n"
+    ));
+}
+
+#[test]
+fn unannotated_function_return_type_is_inferred() {
+    let msg = type_err("fn twice(x: Int) ::\n    return x * 2\n::fn\nlet y: String := twice(3)\n");
+    assert!(msg.contains("expected String, found Int"), "{msg}");
+}
+
+#[test]
+fn mixed_returns_stay_dynamic() {
+    assert!(type_ok(
+        "fn pick(flag: Bool) ::\n    if flag ::\n        return 1\n    ::if\n    return \"one\"\n::fn\nlet y: String := pick(false)\n"
+    ));
+}
+
+#[test]
+fn not_none_check_narrows_optional() {
+    assert!(type_ok(
+        "fn need(s: String) -> Int ::\n    return 1\n::fn\n\
+         fn f(t: String?) -> Int ::\n    if t != none ::\n        return need(t)\n    ::if\n    return 0\n::fn\n"
+    ));
+}
+
+#[test]
+fn eq_none_check_narrows_else_branch() {
+    assert!(type_ok(
+        "fn need(s: String) -> Int ::\n    return 1\n::fn\n\
+         fn f(t: String?) -> Int ::\n    if t == none ::\n        return 0\n    ::if else ::\n        return need(t)\n    ::else\n::fn\n"
+    ));
+}
+
+#[test]
+fn optional_without_check_is_still_rejected() {
+    let msg = type_err(
+        "fn need(s: String) -> Int ::\n    return 1\n::fn\nfn f(t: String?) -> Int ::\n    return need(t)\n::fn\n",
+    );
+    assert!(msg.contains("expected String, found String?"), "{msg}");
+}
+
+#[test]
+fn length_on_arrays_and_strings_is_int() {
+    assert!(type_ok(
+        "let xs := [1, 2, 3]\nlet n: Int := xs.length + 1\nlet m: Int := \"abc\".length\n"
+    ));
+}
+
+#[test]
+fn syntax_docs_complete_example_type_checks() {
+    let docs = include_str!("../../docs/01_syntax.md");
+    let start = docs.find("## Complete Example").expect("section");
+    let body = &docs[start..];
+    let code_start = body.find("```enkai\n").expect("fence") + "```enkai\n".len();
+    let code_end = body[code_start..].find("```").expect("close") + code_start;
+    let src = &body[code_start..code_end];
+    let m = parse_module(src).expect("parse docs example");
+    let mut tc = TypeChecker::new();
+    tc.check_module(&m).expect("docs example type checks");
+}

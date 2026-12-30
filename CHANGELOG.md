@@ -2,8 +2,24 @@
 
 ## Unreleased
 
+### Language
+- `+` concatenates two Strings (type checker and VM). `String + Int` is still a type error,
+  now with a message that says so.
+- Arithmetic on dynamic values (`json.parse` results, untyped parameters) type-checks and
+  is checked at runtime, which already rejects non-numbers.
+- Unannotated functions get an inferred return type when all their `return`s agree on one
+  concrete type; otherwise the result stays dynamic. Previously the dynamic result could not
+  be used in arithmetic at all.
+- `if x != none ::` narrows an immutable `T?` binding to `T` in the block (`== none` narrows
+  the `else` branch). The `x?` unwrap operator is now documented.
+- `.length` works at runtime on lists, JSON arrays, Strings and Buffers (and types as `Int`).
+- The one-line else form documented in `docs/01_syntax.md` (`::if else ::`) now parses.
+- The `docs/01_syntax.md` "Complete Example" now type-checks and runs; a test keeps it so.
+
 ### Breaking changes
-- None.
+- An unannotated function whose returns all have one type now has that return type, so a
+  caller that assigned its result to a different annotated type is now rejected at check
+  time instead of failing (or silently mis-typing) at runtime.
 
 ## v3.8.0
 
