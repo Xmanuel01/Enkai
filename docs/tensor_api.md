@@ -47,7 +47,7 @@ CPU examples are the safest learner path.
   `tensor.argmax`, `tensor.sort`, `tensor.topk`, `tensor.gather`,
   `tensor.scatter`, `tensor.masked_fill`, `tensor.einsum`, `tensor.conv2d`,
   `tensor.max_pool2d`, `tensor.avg_pool2d`, `tensor.batchnorm1d`,
-  `tensor.attention`.
+  `tensor.attention`, `tensor.causal_attention`, `tensor.masked_attention`.
 - First-party autodiff path: `tensor.requires_grad`, `tensor.require_grad`,
   `tensor.backward`, `tensor.grad`, `tensor.zero_grad`, `tensor.detach`,
   `tensor.no_grad`, `tensor.grad_check`.
@@ -63,9 +63,9 @@ to cut graph history, and `tensor.no_grad(true|false)` to disable or re-enable
 graph construction for a block of code.
 
 Current first-party backward rules cover elementwise add/sub/mul/div, scale,
-rank-2 matmul, reductions, softmax, linear, embedding, layernorm,
-cross-entropy, conv2d, avg/max pool2d, attention, and core unary
-activations/math functions. Unsupported operations remain deterministic forward
+batched matmul, transpose, reshape, reductions, softmax, linear, embedding,
+layernorm, cross-entropy, conv2d, avg/max pool2d, attention (plain, causal and
+masked), and core unary activations/math functions. Unsupported operations remain deterministic forward
 kernels but do not claim gradient coverage until a backward rule is added and
 tested.
 - `tensor.device("cpu"|"cuda:N")`
@@ -82,6 +82,28 @@ tested.
   - `enkai_tensor_lm_init(spec_json, device_handle, seed, out_json, out_len)`
   - `enkai_tensor_forward_lm(params_json, spec_json, input, target, batch, seq, training)`
   - `enkai_tensor_tinylm_init/forward_tinylm` remain supported for compatibility fallback.
+
+## Transformer building blocks (first-party CPU runtime)
+
+- `tensor.matmul(a, b)` multiplies the last two dims and treats the rest as batch
+  dims: `[..., m, k] @ [..., k, n]`. The batch dims must match, or one side may be
+  rank 2 and is shared by every batch (its gradient is summed over the batches).
+- `tensor.transpose(x, d0, d1)` and `tensor.reshape(x, shape)` pass gradients, so
+  `tensor.matmul(q, tensor.transpose(k, r - 2, r - 1))` trains both `q` and `k`.
+- `tensor.attention(q, k, v)` is bidirectional scaled dot-product attention on
+  `[..., T, D]` tensors (rank 3 or more, e.g. `[batch, heads, T, head_dim]`).
+- `tensor.causal_attention(q, k, v)` lets query `i` see keys `0..=i + (Tk - Tq)`, so
+  it also works when a key/value cache is longer than the queries.
+- `tensor.masked_attention(q, k, v, mask)` adds `mask` to the scores before the
+  softmax. `mask` is `[Tq, Tk]` (shared) or matches the batch dims plus `[Tq, Tk]`.
+  Use `-inf` or a large negative number to hide a key. The mask gets no gradient; a
+  query whose keys are all hidden outputs zeros.
+- CPU matmul (forward and backward) runs on `ENKAI_TENSOR_THREADS` threads (default:
+  all cores) once a product has at least 2^18 multiply-adds. Each output is summed in
+  the same order on one thread, so results are bit-identical for any thread count.
+
+These run on the first-party CPU runtime only; the libtorch path has no
+`causal_attention` / `masked_attention` kernel yet.
 
 ## Benchmark Evidence
 
@@ -287,7 +309,8 @@ CPU-runtime OOM guard, not a GPU allocator or full lifetime planner.
   and emit structured evidence under `artifacts/gpu`, but operator-run GPU soak
   evidence is still required for release sign-off.
 - CPU backend still depends on libtorch; a pure CPU kernel set would remove that dependency.
-- Mixed-precision support exists only for torch backends.
+- Mixed-precision support exists only for torch backends. The first-party CPU
+  runtime stores every tensor as f64 whatever `dtype` says (2x the memory of f32).
 - Safety depends on callers honoring documented preconditions; invalid pointers or JSON can still cause undefined behavior.
 
 

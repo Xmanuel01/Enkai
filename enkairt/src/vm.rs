@@ -1888,6 +1888,14 @@ impl VM {
                 "attention".to_string(),
                 native_placeholder("tensor.attention", 3),
             ),
+            (
+                "causal_attention".to_string(),
+                native_placeholder("tensor.causal_attention", 3),
+            ),
+            (
+                "masked_attention".to_string(),
+                native_placeholder("tensor.masked_attention", 4),
+            ),
         ]));
         if let Some(idx) = self.globals_map.get("tensor").copied() {
             self.globals[idx as usize] = tensor_record_value;
@@ -6008,10 +6016,8 @@ impl VM {
                             let shape = shape_from_value(args.get(1).ok_or_else(|| {
                                 RuntimeError::new("tensor.reshape expects shape")
                             })?)?;
-                            ensure_tensor_size(&shape, tensor.data.len())?;
                             self.stack.truncate(callee_index);
-                            self.stack
-                                .push(tensor_value(shape, tensor.data, tensor.dtype));
+                            self.stack.push(tensor_reshape(tensor, shape)?);
                             return Ok(());
                         }
                         if nf.name == "tensor.transpose" {
@@ -6739,6 +6745,29 @@ impl VM {
                             })?)?;
                             self.stack.truncate(callee_index);
                             self.stack.push(tensor_attention(q, k, v)?);
+                            return Ok(());
+                        }
+                        if nf.name == "tensor.causal_attention"
+                            || nf.name == "tensor.masked_attention"
+                        {
+                            let label = nf.name.as_str();
+                            let arg = |index: usize, what: &str| {
+                                args.get(index)
+                                    .ok_or_else(|| {
+                                        RuntimeError::new(&format!("{label} expects {what} Tensor"))
+                                    })
+                                    .and_then(tensor_state)
+                            };
+                            let q = arg(0, "query")?;
+                            let k = arg(1, "key")?;
+                            let v = arg(2, "value")?;
+                            let result = if label == "tensor.causal_attention" {
+                                tensor_causal_attention(q, k, v)?
+                            } else {
+                                tensor_masked_attention(q, k, v, arg(3, "mask")?)?
+                            };
+                            self.stack.truncate(callee_index);
+                            self.stack.push(result);
                             return Ok(());
                         }
                         if nf.name == "sparse.vector" {
@@ -14103,6 +14132,8 @@ fn builtin_enkai_tensor_function(decl: &NativeFunctionDecl) -> Option<NativeFunc
             | "enkai_tensor_avg_pool2d"
             | "enkai_tensor_batchnorm1d"
             | "enkai_tensor_attention"
+            | "enkai_tensor_causal_attention"
+            | "enkai_tensor_masked_attention"
     );
     if !supported {
         return None;
@@ -14273,8 +14304,7 @@ fn dispatch_builtin_enkai_tensor(name: &str, args: &[Value]) -> Result<Value, Ru
                     .ok_or_else(|| RuntimeError::new("enkai_tensor_reshape expects shape"))?,
             )?;
             let shape = parse_shape_json(&shape_json)?;
-            ensure_tensor_size(&shape, tensor.data.len())?;
-            Ok(tensor_value(shape, tensor.data, tensor.dtype))
+            tensor_reshape(tensor, shape)
         }
         "enkai_tensor_transpose" => {
             let tensor = tensor_state(
@@ -14915,6 +14945,19 @@ fn dispatch_builtin_enkai_tensor(name: &str, args: &[Value]) -> Result<Value, Ru
                     .ok_or_else(|| RuntimeError::new("enkai_tensor_attention expects value"))?,
             )?;
             tensor_attention(q, k, v)
+        }
+        "enkai_tensor_causal_attention" | "enkai_tensor_masked_attention" => {
+            let arg = |index: usize, what: &str| {
+                args.get(index)
+                    .ok_or_else(|| RuntimeError::new(&format!("{name} expects {what}")))
+                    .and_then(tensor_state)
+            };
+            let (q, k, v) = (arg(0, "query")?, arg(1, "key")?, arg(2, "value")?);
+            if name == "enkai_tensor_causal_attention" {
+                tensor_causal_attention(q, k, v)
+            } else {
+                tensor_masked_attention(q, k, v, arg(3, "mask")?)
+            }
         }
         _ => Err(RuntimeError::new(
             "unsupported builtin enkai_tensor function",
@@ -16479,7 +16522,48 @@ enum TensorBackward {
         q: TensorState,
         k: TensorState,
         v: TensorState,
+        bias: AttentionBias,
     },
+    Transpose {
+        parent: TensorState,
+        dim0: usize,
+        dim1: usize,
+    },
+    Reshape {
+        parent: TensorState,
+    },
+}
+
+/// Constant (non-learned) score bias applied before the attention softmax.
+#[derive(Clone, Debug)]
+enum AttentionBias {
+    None,
+    /// Key `ki` is visible to query `qi` when `ki <= qi + (tk - tq)`.
+    Causal,
+    /// Additive mask, either `[Tq, Tk]` (shared by every batch) or `[batch, Tq, Tk]`.
+    Additive {
+        values: Vec<f64>,
+        per_batch: bool,
+    },
+}
+
+impl AttentionBias {
+    fn at(&self, batch: usize, qi: usize, ki: usize, tq: usize, tk: usize) -> f64 {
+        match self {
+            AttentionBias::None => 0.0,
+            AttentionBias::Causal => {
+                if ki + tq <= qi + tk {
+                    0.0
+                } else {
+                    f64::NEG_INFINITY
+                }
+            }
+            AttentionBias::Additive { values, per_batch } => {
+                let base = if *per_batch { batch * tq * tk } else { 0 };
+                values[base + qi * tk + ki]
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -16598,7 +16682,10 @@ fn tensor_parents(backward: &TensorBackward) -> Vec<u64> {
             ..
         } => vec![input.id, weight.id, bias.id],
         TensorBackward::Pool2d { input, .. } => vec![input.id],
-        TensorBackward::Attention { q, k, v } => vec![q.id, k.id, v.id],
+        TensorBackward::Attention { q, k, v, .. } => vec![q.id, k.id, v.id],
+        TensorBackward::Transpose { parent, .. } | TensorBackward::Reshape { parent } => {
+            vec![parent.id]
+        }
     }
 }
 
@@ -16705,36 +16792,40 @@ fn tensor_apply_backward(id: u64) -> Result<(), RuntimeError> {
             }
         }
         TensorBackward::Matmul { left, right } => {
-            if left.shape.len() != 2 || right.shape.len() != 2 || node.shape.len() != 2 {
-                return Err(RuntimeError::new("autograd matmul requires rank-2 tensors"));
-            }
-            let m = left.shape[0];
-            let k = left.shape[1];
-            let n = right.shape[1];
+            let (_, batches, m, k, n, lbat, rbat) = matmul_plan(&left.shape, &right.shape)?;
+            let g = MatOperand::plain(&grad, m, n, true);
             if tensor_requires_grad(left.id) {
-                let mut lg = vec![0.0; left.data.len()];
-                for row in 0..m {
-                    for col in 0..k {
-                        let mut sum = 0.0;
-                        for out_col in 0..n {
-                            sum += grad[row * n + out_col] * right.data[col * n + out_col];
-                        }
-                        lg[row * k + col] = sum;
-                    }
-                }
+                // dL/dA = G @ B^T
+                let lg = matmul_kernel(
+                    g,
+                    MatOperand::transposed(&right.data, k, n, rbat),
+                    batches,
+                    m,
+                    n,
+                    k,
+                );
+                let lg = if lbat {
+                    lg
+                } else {
+                    sum_batches(lg, batches, m * k)
+                };
                 tensor_add_grad(left.id, lg);
             }
             if tensor_requires_grad(right.id) {
-                let mut rg = vec![0.0; right.data.len()];
-                for row in 0..k {
-                    for col in 0..n {
-                        let mut sum = 0.0;
-                        for batch in 0..m {
-                            sum += left.data[batch * k + row] * grad[batch * n + col];
-                        }
-                        rg[row * n + col] = sum;
-                    }
-                }
+                // dL/dB = A^T @ G
+                let rg = matmul_kernel(
+                    MatOperand::transposed(&left.data, m, k, lbat),
+                    g,
+                    batches,
+                    k,
+                    m,
+                    n,
+                );
+                let rg = if rbat {
+                    rg
+                } else {
+                    sum_batches(rg, batches, k * n)
+                };
                 tensor_add_grad(right.id, rg);
             }
         }
@@ -17114,43 +17205,21 @@ fn tensor_apply_backward(id: u64) -> Result<(), RuntimeError> {
             }
             tensor_add_grad(input.id, ig);
         }
-        TensorBackward::Attention { q, k, v } => {
-            if q.shape.len() != 3
-                || k.shape.len() != 3
-                || v.shape.len() != 3
-                || node.shape.len() != 3
-            {
-                return Err(RuntimeError::new(
-                    "autograd attention requires rank-3 tensors",
-                ));
-            }
-            let (batches, tq, d) = (q.shape[0], q.shape[1], q.shape[2]);
-            let tk = k.shape[1];
-            let dv = v.shape[2];
+        TensorBackward::Attention { q, k, v, bias } => {
+            let (batches, tq, d) = attention_dims(&q.shape);
+            let (_, tk, _) = attention_dims(&k.shape);
+            let (_, _, dv) = attention_dims(&v.shape);
             let scale = (d as f64).sqrt();
             let mut qg = vec![0.0; q.data.len()];
             let mut kg = vec![0.0; k.data.len()];
             let mut vg = vec![0.0; v.data.len()];
             for batch in 0..batches {
                 for qi in 0..tq {
-                    let mut scores = vec![0.0; tk];
-                    for ki in 0..tk {
-                        let mut score = 0.0;
-                        for di in 0..d {
-                            score += q.data[(batch * tq + qi) * d + di]
-                                * k.data[(batch * tk + ki) * d + di];
-                        }
-                        scores[ki] = score / scale;
-                    }
-                    let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let denom = scores
-                        .iter()
-                        .map(|score| (score - max_score).exp())
-                        .sum::<f64>();
-                    let probs = scores
-                        .iter()
-                        .map(|score| (score - max_score).exp() / denom)
-                        .collect::<Vec<_>>();
+                    let Some(probs) =
+                        attention_probs(&q.data, &k.data, &bias, batch, qi, (tq, tk, d))
+                    else {
+                        continue;
+                    };
                     let mut dprob = vec![0.0; tk];
                     for ki in 0..tk {
                         for di in 0..dv {
@@ -17183,6 +17252,18 @@ fn tensor_apply_backward(id: u64) -> Result<(), RuntimeError> {
             }
             if tensor_requires_grad(v.id) {
                 tensor_add_grad(v.id, vg);
+            }
+        }
+        TensorBackward::Transpose { parent, dim0, dim1 } => {
+            if tensor_requires_grad(parent.id) {
+                // The gradient of a transpose is the same transpose of the gradient.
+                let back = transpose_data(&grad, &node.shape, dim0, dim1);
+                tensor_add_grad(parent.id, back);
+            }
+        }
+        TensorBackward::Reshape { parent } => {
+            if tensor_requires_grad(parent.id) {
+                tensor_add_grad(parent.id, grad.clone());
             }
         }
     }
@@ -17797,24 +17878,57 @@ fn tensor_unary(tensor: TensorState, op: &str) -> Result<Value, RuntimeError> {
     )
 }
 
-fn tensor_transpose(tensor: TensorState, dim0: usize, dim1: usize) -> Result<Value, RuntimeError> {
-    check_tensor_dim(&tensor.shape, dim0, "tensor.transpose")?;
-    check_tensor_dim(&tensor.shape, dim1, "tensor.transpose")?;
-    if dim0 == dim1 {
-        return Ok(tensor_value(tensor.shape, tensor.data, tensor.dtype));
-    }
-    let old_shape = tensor.shape;
-    let old_strides = tensor_strides(&old_shape);
-    let mut new_shape = old_shape.clone();
+fn transpose_data(data: &[f64], shape: &[usize], dim0: usize, dim1: usize) -> Vec<f64> {
+    let old_strides = tensor_strides(shape);
+    let mut new_shape = shape.to_vec();
     new_shape.swap(dim0, dim1);
     let new_strides = tensor_strides(&new_shape);
-    let mut out = vec![0.0; tensor.data.len()];
+    let mut out = vec![0.0; data.len()];
     for (new_flat, slot) in out.iter_mut().enumerate() {
         let mut indices = tensor_indices_from_flat(new_flat, &new_shape, &new_strides);
         indices.swap(dim0, dim1);
-        *slot = tensor.data[tensor_flat_index(&indices, &old_strides)];
+        *slot = data[tensor_flat_index(&indices, &old_strides)];
     }
-    Ok(tensor_value(new_shape, out, tensor.dtype))
+    out
+}
+
+fn tensor_transpose(tensor: TensorState, dim0: usize, dim1: usize) -> Result<Value, RuntimeError> {
+    check_tensor_dim(&tensor.shape, dim0, "tensor.transpose")?;
+    check_tensor_dim(&tensor.shape, dim1, "tensor.transpose")?;
+    let requires_grad = any_tensor_requires_grad(&[&tensor]);
+    let mut new_shape = tensor.shape.clone();
+    new_shape.swap(dim0, dim1);
+    let out = if dim0 == dim1 {
+        tensor.data.clone()
+    } else {
+        transpose_data(&tensor.data, &tensor.shape, dim0, dim1)
+    };
+    let dtype = tensor.dtype.clone();
+    tensor_value_with_autograd(
+        new_shape,
+        out,
+        dtype,
+        requires_grad,
+        TensorBackward::Transpose {
+            parent: tensor,
+            dim0,
+            dim1,
+        },
+    )
+}
+
+fn tensor_reshape(tensor: TensorState, shape: Vec<usize>) -> Result<Value, RuntimeError> {
+    ensure_tensor_size(&shape, tensor.data.len())?;
+    let requires_grad = any_tensor_requires_grad(&[&tensor]);
+    let data = tensor.data.clone();
+    let dtype = tensor.dtype.clone();
+    tensor_value_with_autograd(
+        shape,
+        data,
+        dtype,
+        requires_grad,
+        TensorBackward::Reshape { parent: tensor },
+    )
 }
 
 fn tensor_slice(
@@ -18796,38 +18910,136 @@ fn tensor_batchnorm1d(
     Ok(tensor_value(input.shape, out, input.dtype))
 }
 
+/// Splits `[..., T, D]` into (batch = product of leading dims, T, D).
+fn attention_dims(shape: &[usize]) -> (usize, usize, usize) {
+    let rank = shape.len();
+    let batch = shape[..rank - 2].iter().product::<usize>();
+    (batch, shape[rank - 2], shape[rank - 1])
+}
+
+/// Row-wise attention probabilities for one query, or `None` when every key is masked.
+fn attention_probs(
+    q: &[f64],
+    k: &[f64],
+    bias: &AttentionBias,
+    batch: usize,
+    qi: usize,
+    dims: (usize, usize, usize),
+) -> Option<Vec<f64>> {
+    let (tq, tk, d) = dims;
+    let scale = (d as f64).sqrt();
+    let mut scores = vec![0.0; tk];
+    for (ki, slot) in scores.iter_mut().enumerate() {
+        let mut score = 0.0;
+        for di in 0..d {
+            score += q[(batch * tq + qi) * d + di] * k[(batch * tk + ki) * d + di];
+        }
+        *slot = score / scale + bias.at(batch, qi, ki, tq, tk);
+    }
+    let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if max_score == f64::NEG_INFINITY {
+        return None;
+    }
+    let denom = scores
+        .iter()
+        .map(|score| (score - max_score).exp())
+        .sum::<f64>();
+    Some(
+        scores
+            .iter()
+            .map(|score| (score - max_score).exp() / denom)
+            .collect(),
+    )
+}
+
 fn tensor_attention(q: TensorState, k: TensorState, v: TensorState) -> Result<Value, RuntimeError> {
-    if q.shape.len() != 3 || k.shape.len() != 3 || v.shape.len() != 3 {
+    tensor_attention_with_bias(q, k, v, AttentionBias::None, "tensor.attention")
+}
+
+fn tensor_causal_attention(
+    q: TensorState,
+    k: TensorState,
+    v: TensorState,
+) -> Result<Value, RuntimeError> {
+    tensor_attention_with_bias(q, k, v, AttentionBias::Causal, "tensor.causal_attention")
+}
+
+fn tensor_masked_attention(
+    q: TensorState,
+    k: TensorState,
+    v: TensorState,
+    mask: TensorState,
+) -> Result<Value, RuntimeError> {
+    if q.shape.len() < 3 {
         return Err(RuntimeError::new(
-            "tensor.attention requires [B,T,D] tensors",
+            "tensor.masked_attention requires [..., T, D] tensors",
         ));
     }
-    let (b, tq, d) = (q.shape[0], q.shape[1], q.shape[2]);
-    let (bk, tk, dk) = (k.shape[0], k.shape[1], k.shape[2]);
-    let (bv, tv, dv) = (v.shape[0], v.shape[1], v.shape[2]);
-    if b != bk || b != bv || d != dk || tk != tv {
-        return Err(RuntimeError::new("tensor.attention shape mismatch"));
+    let (batch, tq, _) = attention_dims(&q.shape);
+    let tk = k
+        .shape
+        .get(k.shape.len().saturating_sub(2))
+        .copied()
+        .unwrap_or(0);
+    let per_batch = if mask.shape == [tq, tk] {
+        false
+    } else if mask.data.len() == batch * tq * tk
+        && mask.shape.len() >= 2
+        && mask.shape[mask.shape.len() - 2..] == [tq, tk]
+    {
+        true
+    } else {
+        return Err(RuntimeError::new(&format!(
+            "tensor.masked_attention mask must be [Tq, Tk] = [{tq}, {tk}] or match the batch dims, got {:?}",
+            mask.shape
+        )));
+    };
+    if mask
+        .data
+        .iter()
+        .any(|value| value.is_nan() || *value == f64::INFINITY)
+    {
+        return Err(RuntimeError::new(
+            "tensor.masked_attention mask values must be finite or -inf",
+        ));
+    }
+    let bias = AttentionBias::Additive {
+        values: mask.data,
+        per_batch,
+    };
+    tensor_attention_with_bias(q, k, v, bias, "tensor.masked_attention")
+}
+
+fn tensor_attention_with_bias(
+    q: TensorState,
+    k: TensorState,
+    v: TensorState,
+    bias: AttentionBias,
+    label: &str,
+) -> Result<Value, RuntimeError> {
+    if q.shape.len() < 3 || k.shape.len() != q.shape.len() || v.shape.len() != q.shape.len() {
+        return Err(RuntimeError::new(&format!(
+            "{label} requires [B,T,D] (or [..., T, D]) tensors of equal rank"
+        )));
+    }
+    let rank = q.shape.len();
+    if q.shape[..rank - 2] != k.shape[..rank - 2] || q.shape[..rank - 2] != v.shape[..rank - 2] {
+        return Err(RuntimeError::new(&format!("{label} shape mismatch")));
+    }
+    let (b, tq, d) = attention_dims(&q.shape);
+    let (_, tk, dk) = attention_dims(&k.shape);
+    let (_, tv, dv) = attention_dims(&v.shape);
+    if d != dk || tk != tv {
+        return Err(RuntimeError::new(&format!("{label} shape mismatch")));
     }
     let mut out = vec![0.0; b * tq * dv];
-    let scale = (d as f64).sqrt();
     for batch in 0..b {
         for qi in 0..tq {
-            let mut scores = vec![0.0; tk];
-            for ki in 0..tk {
-                let mut score = 0.0;
-                for di in 0..d {
-                    score +=
-                        q.data[(batch * tq + qi) * d + di] * k.data[(batch * tk + ki) * d + di];
-                }
-                scores[ki] = score / scale;
-            }
-            let max_score = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let denom = scores
-                .iter()
-                .map(|score| (score - max_score).exp())
-                .sum::<f64>();
-            for vi in 0..tk {
-                let weight = (scores[vi] - max_score).exp() / denom;
+            let Some(probs) = attention_probs(&q.data, &k.data, &bias, batch, qi, (tq, tk, d))
+            else {
+                continue;
+            };
+            for (vi, weight) in probs.iter().enumerate() {
                 for di in 0..dv {
                     out[(batch * tq + qi) * dv + di] +=
                         weight * v.data[(batch * tv + vi) * dv + di];
@@ -18837,47 +19049,182 @@ fn tensor_attention(q: TensorState, k: TensorState, v: TensorState) -> Result<Va
     }
     let requires_grad = any_tensor_requires_grad(&[&q, &k, &v]);
     let dtype = q.dtype.clone();
+    let mut out_shape = q.shape[..rank - 1].to_vec();
+    out_shape.push(dv);
     tensor_value_with_autograd(
-        vec![b, tq, dv],
+        out_shape,
         out,
         dtype,
         requires_grad,
-        TensorBackward::Attention { q, k, v },
+        TensorBackward::Attention { q, k, v, bias },
     )
 }
 
-fn tensor_matmul(left: TensorState, right: TensorState) -> Result<Value, RuntimeError> {
-    if left.shape.len() != 2 || right.shape.len() != 2 {
-        return Err(RuntimeError::new(
-            "enkai_tensor_matmul requires rank-2 tensors",
-        ));
-    }
-    let m = left.shape[0];
-    let k = left.shape[1];
-    let right_k = right.shape[0];
-    let n = right.shape[1];
-    if k != right_k {
-        return Err(RuntimeError::new("enkai_tensor_matmul shape mismatch"));
-    }
-    let mut out = vec![0.0; m * n];
-    for row in 0..m {
-        for col in 0..n {
-            let mut sum = 0.0;
-            for idx in 0..k {
-                sum += left.data[row * k + idx] * right.data[idx * n + col];
-            }
-            out[row * n + col] = sum;
+/// Operand of a (possibly batched, possibly transposed) matrix product.
+#[derive(Clone, Copy)]
+struct MatOperand<'a> {
+    data: &'a [f64],
+    /// Stride between batches, or 0 when one matrix is shared by every batch.
+    batch_stride: usize,
+    row_stride: usize,
+    col_stride: usize,
+}
+
+impl MatOperand<'_> {
+    fn plain(data: &[f64], rows: usize, cols: usize, batched: bool) -> MatOperand<'_> {
+        MatOperand {
+            data,
+            batch_stride: if batched { rows * cols } else { 0 },
+            row_stride: cols,
+            col_stride: 1,
         }
     }
+
+    fn transposed(data: &[f64], rows: usize, cols: usize, batched: bool) -> MatOperand<'_> {
+        // Viewing a stored [rows, cols] matrix as [cols, rows].
+        MatOperand {
+            data,
+            batch_stride: if batched { rows * cols } else { 0 },
+            row_stride: 1,
+            col_stride: cols,
+        }
+    }
+
+    #[inline]
+    fn at(&self, batch: usize, row: usize, col: usize) -> f64 {
+        self.data[batch * self.batch_stride + row * self.row_stride + col * self.col_stride]
+    }
+}
+
+/// Worker threads for CPU tensor kernels: `ENKAI_TENSOR_THREADS`, else the machine's
+/// available parallelism.
+fn tensor_kernel_threads() -> usize {
+    static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *THREADS.get_or_init(|| {
+        std::env::var("ENKAI_TENSOR_THREADS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            })
+    })
+}
+
+/// Below this many multiply-adds a product runs on the calling thread.
+const TENSOR_PARALLEL_MIN_FLOPS: usize = 1 << 18;
+
+/// `out[b, i, j] = sum_p a[b, i, p] * b[b, p, j]` for `batches` products of `m x k` by
+/// `k x n`. Every output element is summed over `p` in ascending order by exactly one
+/// thread, so results are bit-identical for any thread count.
+fn matmul_kernel(
+    a: MatOperand<'_>,
+    b: MatOperand<'_>,
+    batches: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Vec<f64> {
+    let rows = batches * m;
+    let mut out = vec![0.0; rows * n];
+    if n == 0 || rows == 0 {
+        return out;
+    }
+    let fill = |first_row: usize, chunk: &mut [f64]| {
+        for (offset, out_row) in chunk.chunks_mut(n).enumerate() {
+            let global = first_row + offset;
+            let (batch, row) = (global / m, global % m);
+            for (col, slot) in out_row.iter_mut().enumerate() {
+                let mut sum = 0.0;
+                for idx in 0..k {
+                    sum += a.at(batch, row, idx) * b.at(batch, idx, col);
+                }
+                *slot = sum;
+            }
+        }
+    };
+    let threads = tensor_kernel_threads().min(rows);
+    if threads <= 1 || rows.saturating_mul(n).saturating_mul(k) < TENSOR_PARALLEL_MIN_FLOPS {
+        fill(0, &mut out);
+        return out;
+    }
+    let rows_per_thread = rows.div_ceil(threads);
+    std::thread::scope(|scope| {
+        for (index, chunk) in out.chunks_mut(rows_per_thread * n).enumerate() {
+            let fill = &fill;
+            scope.spawn(move || fill(index * rows_per_thread, chunk));
+        }
+    });
+    out
+}
+
+/// Shapes of a matmul: (output batch dims, batches, m, k, n, left batched, right batched).
+type MatmulPlan = (Vec<usize>, usize, usize, usize, usize, bool, bool);
+
+fn matmul_plan(left: &[usize], right: &[usize]) -> Result<MatmulPlan, RuntimeError> {
+    if left.len() < 2 || right.len() < 2 {
+        return Err(RuntimeError::new(
+            "tensor.matmul requires tensors of rank 2 or more",
+        ));
+    }
+    let (lb, rb) = (&left[..left.len() - 2], &right[..right.len() - 2]);
+    let (m, k) = (left[left.len() - 2], left[left.len() - 1]);
+    let (right_k, n) = (right[right.len() - 2], right[right.len() - 1]);
+    if k != right_k {
+        return Err(RuntimeError::new(&format!(
+            "enkai_tensor_matmul shape mismatch: {left:?} @ {right:?}"
+        )));
+    }
+    let batch_dims = if lb == rb || rb.is_empty() {
+        lb.to_vec()
+    } else if lb.is_empty() {
+        rb.to_vec()
+    } else {
+        return Err(RuntimeError::new(&format!(
+            "tensor.matmul batch dims must match (or one side must be rank 2): {left:?} @ {right:?}"
+        )));
+    };
+    let batches = batch_dims.iter().product::<usize>();
+    Ok((batch_dims, batches, m, k, n, !lb.is_empty(), !rb.is_empty()))
+}
+
+fn tensor_matmul(left: TensorState, right: TensorState) -> Result<Value, RuntimeError> {
+    let (batch_dims, batches, m, k, n, lbat, rbat) = matmul_plan(&left.shape, &right.shape)?;
+    let out = matmul_kernel(
+        MatOperand::plain(&left.data, m, k, lbat),
+        MatOperand::plain(&right.data, k, n, rbat),
+        batches,
+        m,
+        k,
+        n,
+    );
+    let mut shape = batch_dims;
+    shape.extend([m, n]);
     let requires_grad = any_tensor_requires_grad(&[&left, &right]);
     let dtype = left.dtype.clone();
     tensor_value_with_autograd(
-        vec![m, n],
+        shape,
         out,
         dtype,
         requires_grad,
         TensorBackward::Matmul { left, right },
     )
+}
+
+/// Sums `batches` stacked gradients of one shared matrix in batch order.
+fn sum_batches(grads: Vec<f64>, batches: usize, len: usize) -> Vec<f64> {
+    if batches <= 1 {
+        return grads;
+    }
+    let mut out = vec![0.0; len];
+    for chunk in grads.chunks(len) {
+        for (slot, value) in out.iter_mut().zip(chunk) {
+            *slot += value;
+        }
+    }
+    out
 }
 
 fn list_from_f64(values: Vec<f64>) -> Value {
@@ -19761,6 +20108,56 @@ fn describe_ffi_type_value(ty: &FfiType) -> Value {
 mod tests {
     use super::*;
     use enkaic::bytecode::{ByteFunction, Chunk, NativeFunctionDecl};
+
+    /// `import std::tensor` programs reach the runtime through the `enkai_tensor_*`
+    /// builtin table rather than the `tensor.*` placeholders; check the new ops there.
+    #[test]
+    fn builtin_enkai_tensor_table_runs_causal_masked_attention_and_reshape_grad() {
+        let t = |shape: Vec<usize>, data: Vec<f64>| tensor_value(shape, data, "f64");
+        let q = t(vec![1, 2, 1], vec![1.0, 1.0]);
+        let v = t(vec![1, 2, 1], vec![3.0, 5.0]);
+        let causal = dispatch_builtin_enkai_tensor(
+            "enkai_tensor_causal_attention",
+            &[q.clone(), q.clone(), v.clone()],
+        )
+        .expect("causal");
+        let out = tensor_state(&causal).expect("tensor").data;
+        assert_eq!(out[0], 3.0, "first query only sees the first key");
+        assert!((out[1] - 4.0).abs() < 1e-12, "{out:?}");
+        let mask = t(vec![2, 2], vec![0.0, f64::NEG_INFINITY, 0.0, 0.0]);
+        let masked = dispatch_builtin_enkai_tensor(
+            "enkai_tensor_masked_attention",
+            &[q.clone(), q, v, mask],
+        )
+        .expect("masked");
+        assert_eq!(tensor_state(&masked).expect("tensor").data, out);
+
+        let x = tensor_leaf_with_grad(tensor_state(&t(vec![2, 3], vec![1.0; 6])).unwrap())
+            .expect("leaf");
+        let reshaped = dispatch_builtin_enkai_tensor(
+            "enkai_tensor_reshape",
+            &[x.clone(), string_value("[3, 2]")],
+        )
+        .expect("reshape");
+        let loss = tensor_sum_all_for_test(&reshaped);
+        tensor_backward(tensor_state(&loss).unwrap()).expect("backward");
+        let grad = tensor_grad_value(tensor_state(&x).unwrap());
+        assert_eq!(tensor_state(&grad).unwrap().data, vec![1.0; 6]);
+    }
+
+    fn tensor_sum_all_for_test(value: &Value) -> Value {
+        let state = tensor_state(value).unwrap();
+        let rank = state.shape.len();
+        let mut current = value.clone();
+        for dim in (0..rank).rev() {
+            current = dispatch_builtin_enkai_tensor(
+                "enkai_tensor_sum",
+                &[current, Value::Int(dim as i64), Value::Int(0)],
+            )
+            .expect("sum");
+        }
+        current
+    }
 
     fn record_field(value: &Value, key: &str) -> Value {
         match value {

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Tensor runtime (first-party CPU)
+- `tensor.matmul` handles batched inputs (`[..., m, k] @ [..., k, n]`, or a shared
+  rank-2 side) in forward and backward.
+- `tensor.transpose` and `tensor.reshape` now pass gradients (they used to cut the graph).
+- New `tensor.causal_attention(q, k, v)` and `tensor.masked_attention(q, k, v, mask)`,
+  with backward rules; all attention ops accept `[..., T, D]` (e.g. multi-head rank 4).
+- Matmul uses all cores (`ENKAI_TENSOR_THREADS` to override) with bit-identical results.
+- Tests check every new result against a naive reference and every gradient against
+  finite differences (`enkairt/tests/tensor_training_ops.rs`).
+
 ### Breaking changes
 - None.
 
