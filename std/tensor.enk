@@ -57,6 +57,8 @@ native::import "enkai_tensor" ::
     fn enkai_tensor_avg_pool2d(input: Int, kernel: Int, stride: Int) -> Int
     fn enkai_tensor_batchnorm1d(input: Int, gamma: Int, beta: Int, eps: Float, training: Int) -> Int
     fn enkai_tensor_attention(q: Int, k: Int, v: Int) -> Int
+    fn enkai_tensor_causal_attention(q: Int, k: Int, v: Int) -> Int
+    fn enkai_tensor_masked_attention(q: Int, k: Int, v: Int, mask: Int) -> Int
     fn enkai_tensor_shape(x: Int) -> String
     fn enkai_tensor_cross_entropy(logits: Int, targets: Int) -> Int
     fn enkai_tensor_backward(loss: Int) -> Int
@@ -329,6 +331,20 @@ pub fn batchnorm1d(input: Tensor, gamma: Tensor, beta: Tensor, eps: Float, train
 
 pub fn attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor ::
     return enkai_tensor_attention(q, k, v)
+::
+
+// Scaled dot-product attention with an additive score mask: mask is [Tq, Tk] (shared by
+// every batch) or matches q's leading dims plus [Tq, Tk]; -inf (or a large negative
+// number) hides a key. q, k and v are [..., T, D]. The mask gets no gradient.
+pub fn masked_attention(q: Tensor, k: Tensor, v: Tensor, mask: Tensor) -> Tensor ::
+    return enkai_tensor_masked_attention(q, k, v, mask)
+::
+
+// Causal (decoder) attention: query i sees keys 0..=i + (Tk - Tq), so it also works with a
+// key/value cache longer than the queries. Like attention, this runs on the VM's CPU
+// tensor runtime; there is no libtorch kernel for it yet.
+pub fn causal_attention(q: Tensor, k: Tensor, v: Tensor) -> Tensor ::
+    return enkai_tensor_causal_attention(q, k, v)
 ::
 
 pub fn shape(x: Tensor) ::
