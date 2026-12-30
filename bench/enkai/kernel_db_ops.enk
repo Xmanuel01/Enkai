@@ -1,3 +1,4 @@
+import std::json
 native::import "enkai_native" ::
     fn db_sqlite_open(path: String) -> Int
     fn db_sqlite_close(handle: Int) -> Bool

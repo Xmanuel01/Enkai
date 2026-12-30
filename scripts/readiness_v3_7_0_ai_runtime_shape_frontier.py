@@ -21,7 +21,7 @@ def write_json(path: Path, payload: Any) -> None:
 
 def write_config(path: Path, payload: dict[str, Any]) -> None:
     escaped = json.dumps(payload).replace('\\', '\\\\').replace('"', '\\"')
-    source = f'fn main() ::\n    return json.parse("{escaped}")\n::\n'
+    source = f'import std::json\nfn main() ::\n    return json.parse("{escaped}")\n::\n'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding="utf-8")
 

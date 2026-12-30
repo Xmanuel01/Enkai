@@ -216,6 +216,9 @@ fn resolve_std_module(root: &Path, segments: &[String]) -> Option<PathBuf> {
             }
         }
     }
+    // Last resort for builds run from a source checkout (tests, `cargo run`): the
+    // repository's own std, as `enkai`'s bundled_std_override already does for programs.
+    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("std"));
     for base in candidates {
         let mut path = base.clone();
         for segment in segments {

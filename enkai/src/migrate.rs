@@ -309,7 +309,10 @@ fn write_migrated_config(path: &Path, config: &Value) -> Result<(), String> {
     }
     let json_text = serde_json::to_string(config).map_err(|err| err.to_string())?;
     let escaped = json_text.replace('\\', "\\\\").replace('\"', "\\\"");
-    let source = format!("fn main() ::\n    return json.parse(\"{}\")\n::\n", escaped);
+    let source = format!(
+        "import std::json\nfn main() ::\n    return json.parse(\"{}\")\n::\n",
+        escaped
+    );
     fs::write(path, source).map_err(|err| err.to_string())
 }
 
@@ -684,7 +687,10 @@ mod tests {
         })
         .to_string();
         let escaped = config.replace('\\', "\\\\").replace('\"', "\\\"");
-        let source = format!("fn main() ::\n    return json.parse(\"{}\")\n::\n", escaped);
+        let source = format!(
+            "import std::json\nfn main() ::\n    return json.parse(\"{}\")\n::\n",
+            escaped
+        );
         fs::write(path, source).expect("write config");
     }
 
@@ -769,7 +775,10 @@ mod tests {
         let escaped = json.replace('\\', "\\\\").replace('\"', "\\\"");
         fs::write(
             &config,
-            format!("fn main() ::\n    return json.parse(\"{}\")\n::\n", escaped),
+            format!(
+                "import std::json\nfn main() ::\n    return json.parse(\"{}\")\n::\n",
+                escaped
+            ),
         )
         .expect("config");
         let step = dir.path().join("checkpoints").join("step_00000001");

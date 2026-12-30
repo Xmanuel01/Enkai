@@ -93,7 +93,7 @@ def resolve_tensor_lib() -> pathlib.Path | None:
 
 def write_enkai_config(path: pathlib.Path, cfg: dict[str, Any]) -> None:
     payload = json.dumps(cfg, separators=(",", ":")).replace("\\", "\\\\").replace('"', '\\"')
-    source = f'fn main() ::\n    return json.parse("{payload}")\n::\n'
+    source = f'import std::json\nfn main() ::\n    return json.parse("{payload}")\n::\n'
     path.write_text(source, encoding="utf-8")
 
 

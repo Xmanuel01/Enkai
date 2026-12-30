@@ -23,7 +23,7 @@ def run(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
 
 def write_train_config(path: Path, payload: dict) -> None:
     escaped = json.dumps(payload).replace('\\', '\\\\').replace('"', '\\"')
-    source = f'fn main() ::\n    return json.parse("{escaped}")\n::\n'
+    source = f'import std::json\nfn main() ::\n    return json.parse("{escaped}")\n::\n'
     path.write_text(source, encoding="utf-8")
 
 

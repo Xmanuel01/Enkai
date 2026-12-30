@@ -272,7 +272,7 @@ jobs:
       - name: Build native runtime module
         run: cargo build -p enkai_native
       - name: Bootstrap parity tests
-        run: cargo test -p enkai --bin enkai bootstrap::tests::
+        run: "cargo test -p enkai --bin enkai bootstrap::tests::"
   selfhost-mainline:
     runs-on: ubuntu-latest
     steps:
