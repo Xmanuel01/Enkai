@@ -21,7 +21,7 @@ def write_json(path: Path, payload: Any) -> None:
 
 def write_config(path: Path, payload: dict[str, Any]) -> None:
     escaped = json.dumps(payload).replace('\\', '\\\\').replace('"', '\\"')
-    source = f'fn main() ::\n    return json.parse("{escaped}")\n::\n'
+    source = f'import std::json\nfn main() ::\n    return json.parse("{escaped}")\n::\n'
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(source, encoding="utf-8")
 
@@ -90,7 +90,7 @@ def main() -> int:
     base_report = read_json(Path(base_config["checkpoint_dir"]) / "ai_runtime_report.json") if valid_train["passed"] else None
 
     malformed_json_path = work_root / "malformed_json.enk"
-    malformed_json_path.write_text('fn main() ::\n    return json.parse("{broken")\n::\n', encoding="utf-8")
+    malformed_json_path.write_text('import std::json\nfn main() ::\n    return json.parse("{broken")\n::\n', encoding="utf-8")
     malformed_json = run_command([str(enkai_bin), "train", str(malformed_json_path)], workspace, env)
 
     env_multinode_cfg = dict(base_config)

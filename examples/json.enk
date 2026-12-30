@@ -1,3 +1,4 @@
+import std::json
 pub fn parse(text: String) ::
     return json.parse(text)
 ::

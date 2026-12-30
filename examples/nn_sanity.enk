@@ -1,3 +1,4 @@
+import std::json
 // Minimal frontend sanity specimen for the nn/tensor stack.
 
 fn main() -> Int ::

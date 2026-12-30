@@ -1152,7 +1152,10 @@ mod tests {
             "tokenizer_train": { "path": data.to_string_lossy(), "vocab_size": 8 }
         });
         let escaped = json.to_string().replace('\\', "\\\\").replace('\"', "\\\"");
-        let source = format!("fn main() ::\n    return json.parse(\"{}\")\n::\n", escaped);
+        let source = format!(
+            "import std::json\nfn main() ::\n    return json.parse(\"{}\")\n::\n",
+            escaped
+        );
         fs::write(&config_path, source).expect("config");
         super::train::train(&config_path).expect("train");
         super::train::eval(&config_path).expect("eval");

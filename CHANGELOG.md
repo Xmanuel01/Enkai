@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixes
+- Generated training configs (`enkai migrate config-v1`, train and pipeline helpers)
+  and the readiness/proof scripts wrote `json.parse(...)` without `import std::json`,
+  which the type checker rejects, so they failed before running. They now include the
+  import. This makes the archived v3.7.0 distributed-runtime proofs runnable again.
+- `examples/`, `configs/`, `bench/enkai/kernel_db_ops.enk` and
+  `learn/25_train_small_model.enk` gained the same missing import.
+- Std modules resolve from the source checkout when `ENKAI_STD` is unset and no
+  installed `std/` sits next to the binary (tests and `cargo run`).
+
 ### Breaking changes
 - None.
 

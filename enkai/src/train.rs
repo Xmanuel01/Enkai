@@ -3348,7 +3348,10 @@ mod tests {
     fn write_config(path: &Path, json: &serde_json::Value) -> Result<(), String> {
         let text = json.to_string();
         let escaped = escape_enkai_string(&text);
-        let source = format!("fn main() ::\n    return json.parse(\"{}\")\n::\n", escaped);
+        let source = format!(
+            "import std::json\nfn main() ::\n    return json.parse(\"{}\")\n::\n",
+            escaped
+        );
         fs::write(path, source).map_err(|err| err.to_string())
     }
 

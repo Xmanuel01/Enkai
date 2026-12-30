@@ -1,3 +1,4 @@
+import std::json
 // Lesson 25: Train a tiny model
 // Run: Enkai train learn/25_train_small_model.enk
 // Expected: logs like "step 1 loss ..."

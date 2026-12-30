@@ -1,3 +1,4 @@
+import std::json
 let rows := json.parse("[{\"team\":\"red\",\"score\":\"10\"},{\"team\":\"blue\",\"score\":\"5\"},{\"team\":\"red\",\"score\":\"3\"}]")
 let pipeline := json.parse("{\"name\":\"team_score_summary\",\"stages\":[{\"op\":\"group_agg\",\"key\":\"team\",\"field\":\"score\",\"agg\":\"sum\"}]}")
 let summary := json.parse("{}")
