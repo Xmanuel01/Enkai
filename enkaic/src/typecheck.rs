@@ -60,6 +60,8 @@ pub struct TypeChecker {
     policies: std::collections::HashMap<String, StaticPolicy>,
     source_name: Option<String>,
     source: Option<String>,
+    /// Return types seen in the body of the unannotated function being checked.
+    inferred_returns: Option<Vec<Type>>,
 }
 
 impl Default for TypeChecker {
@@ -72,6 +74,7 @@ impl Default for TypeChecker {
             policies: std::collections::HashMap::new(),
             source_name: None,
             source: None,
+            inferred_returns: None,
         }
     }
 }
@@ -97,6 +100,7 @@ impl TypeChecker {
             policies: std::collections::HashMap::new(),
             source_name: None,
             source: None,
+            inferred_returns: None,
         }
     }
 
@@ -148,6 +152,48 @@ impl TypeChecker {
             }
         }
         None
+    }
+
+    /// For `name != none` / `name == none` on an immutable optional binding, returns
+    /// the binding name, its non-optional type, and whether the narrowing applies to
+    /// the else branch (`==`) rather than the then block (`!=`).
+    fn none_check_narrowing(&self, cond: &Expr) -> Option<(String, Type, bool)> {
+        let Expr::Binary {
+            left, op, right, ..
+        } = cond
+        else {
+            return None;
+        };
+        let in_else = match op {
+            BinaryOp::NotEqual => false,
+            BinaryOp::Equal => true,
+            _ => return None,
+        };
+        let is_none = |e: &Expr| {
+            matches!(
+                e,
+                Expr::Literal {
+                    lit: Literal::None,
+                    ..
+                }
+            )
+        };
+        let name = match (&**left, &**right) {
+            (Expr::Ident { name, .. }, other) | (other, Expr::Ident { name, .. })
+                if is_none(other) =>
+            {
+                name
+            }
+            _ => return None,
+        };
+        let binding = self.resolve_binding(name)?;
+        if binding.mutable {
+            return None;
+        }
+        match binding.ty {
+            Type::Optional(inner) => Some((name.clone(), *inner, in_else)),
+            _ => None,
+        }
     }
 
     fn error(&self, message: impl Into<String>, span: Span) -> TypeError {
@@ -388,10 +434,36 @@ impl TypeChecker {
                         param.mutable,
                     );
                 }
-                for stmt in &decl.body.stmts {
-                    self.check_stmt(stmt, type_from_ref_opt(decl.return_type.clone()))?;
+                let infer = decl.return_type.is_none();
+                let saved = self.inferred_returns.take();
+                if infer {
+                    self.inferred_returns = Some(Vec::new());
                 }
+                let result = decl.body.stmts.iter().try_for_each(|stmt| {
+                    self.check_stmt(stmt, type_from_ref_opt(decl.return_type.clone()))
+                });
+                let seen = std::mem::replace(&mut self.inferred_returns, saved);
                 self.pop();
+                result?;
+                if let Some(ret) = seen.and_then(|types| inferred_return_type(&types)) {
+                    // Unannotated functions keep `Unknown` unless every `return`
+                    // agrees on one concrete type, which then types the callers.
+                    if let Some(BindingInfo {
+                        ty: Type::Function(params, _),
+                        mutable,
+                        constant,
+                    }) = self.scopes[0].get(&decl.name).cloned()
+                    {
+                        self.scopes[0].insert(
+                            decl.name.clone(),
+                            BindingInfo {
+                                ty: Type::Function(params, Box::new(ret)),
+                                mutable,
+                                constant,
+                            },
+                        );
+                    }
+                }
             }
             Item::NativeImport(decl) => {
                 self.check_native_import(decl)?;
@@ -499,13 +571,22 @@ impl TypeChecker {
                 if t_cond != Type::Bool && t_cond != Type::Unknown {
                     return Err(self.error("Condition must be Bool", line_span(cond)));
                 }
+                // `if x != none ::` narrows an immutable `T?` binding to `T` inside the
+                // block (and `if x == none ::` narrows it in the else branch).
+                let narrowed = self.none_check_narrowing(cond);
                 self.push();
+                if let Some((name, inner, false)) = &narrowed {
+                    self.define_binding(name, inner.clone(), false);
+                }
                 for s in &then_block.stmts {
                     self.check_stmt(s, expected_return.clone())?;
                 }
                 self.pop();
                 if let Some(else_b) = else_branch {
                     self.push();
+                    if let Some((name, inner, true)) = &narrowed {
+                        self.define_binding(name, inner.clone(), false);
+                    }
                     match else_b {
                         ElseBranch::Block(b) => {
                             for s in &b.stmts {
@@ -534,6 +615,9 @@ impl TypeChecker {
                 } else {
                     Type::Void
                 };
+                if let Some(seen) = self.inferred_returns.as_mut() {
+                    seen.push(t_val.clone());
+                }
                 if expected_return != Type::Unknown && !compatible(&expected_return, &t_val) {
                     return Err(self.error(
                         format!(
@@ -592,15 +676,24 @@ impl TypeChecker {
                 use BinaryOp::*;
                 match op {
                     Add | Subtract | Multiply | Divide | Modulo => {
-                        if lt == Type::Int && rt == Type::Int {
-                            Ok(Type::Int)
-                        } else if matches!(lt, Type::Float | Type::Int)
-                            && matches!(rt, Type::Float | Type::Int)
-                        {
-                            Ok(Type::Float)
-                        } else {
-                            Err(self.error("Arithmetic expects numbers", span.clone()))
-                        }
+                        arithmetic_result_type(op, &lt, &rt).ok_or_else(|| {
+                            let message = if matches!(op, Add)
+                                && (lt == Type::String || rt == Type::String)
+                            {
+                                format!(
+                                    "'+' joins two Strings or adds two numbers; found {} + {}",
+                                    lt.display(),
+                                    rt.display()
+                                )
+                            } else {
+                                format!(
+                                    "Arithmetic expects numbers; found {} and {}",
+                                    lt.display(),
+                                    rt.display()
+                                )
+                            };
+                            self.error(message, span.clone())
+                        })
                     }
                     And | Or => {
                         if lt == Type::Bool && rt == Type::Bool {
@@ -820,6 +913,18 @@ impl TypeChecker {
                     }
                 }
                 let target_type = self.check_expr(target)?;
+                if name == "length"
+                    && matches!(
+                        target_type,
+                        Type::Array(_)
+                            | Type::List(_)
+                            | Type::Vector(_)
+                            | Type::String
+                            | Type::Buffer
+                    )
+                {
+                    return Ok(Type::Int);
+                }
                 if let Type::Named(type_name) = target_type {
                     if let Some(field_type) = self.record_field_type(&type_name, name) {
                         return Ok(field_type);
@@ -1333,6 +1438,42 @@ fn type_from_ref(r: TypeRef) -> Type {
             Type::Function(p, Box::new(r))
         }
         TypeRef::ConstInt(_) => Type::Unknown,
+    }
+}
+
+/// Result type of `+ - * / %`, or `None` when the operands can never be combined.
+///
+/// `Unknown` operands (JSON values, unannotated returns, untyped parameters) are
+/// accepted and checked by the VM at runtime, which already reports a clear error
+/// for non-numeric values. `String + String` is concatenation.
+/// The single concrete type every `return` in a function agrees on, if any.
+fn inferred_return_type(types: &[Type]) -> Option<Type> {
+    let first = types.first()?;
+    if matches!(first, Type::Unknown | Type::Void) {
+        return None;
+    }
+    if matches!(first, Type::Optional(inner) if **inner == Type::Unknown) {
+        return None;
+    }
+    types.iter().all(|t| t == first).then(|| first.clone())
+}
+
+fn arithmetic_result_type(op: &BinaryOp, lt: &Type, rt: &Type) -> Option<Type> {
+    let numeric = |t: &Type| matches!(t, Type::Int | Type::Float);
+    match (lt, rt) {
+        (Type::Int, Type::Int) => Some(Type::Int),
+        (l, r) if numeric(l) && numeric(r) => Some(Type::Float),
+        (Type::String, Type::String) if matches!(op, BinaryOp::Add) => Some(Type::String),
+        (Type::String, Type::Unknown) | (Type::Unknown, Type::String)
+            if matches!(op, BinaryOp::Add) =>
+        {
+            Some(Type::String)
+        }
+        (Type::Unknown, Type::Unknown) => Some(Type::Unknown),
+        // Unknown with Float is Float either way; with Int it may be Int or Float.
+        (Type::Unknown, Type::Float) | (Type::Float, Type::Unknown) => Some(Type::Float),
+        (Type::Unknown, other) | (other, Type::Unknown) if numeric(other) => Some(Type::Unknown),
+        _ => None,
     }
 }
 

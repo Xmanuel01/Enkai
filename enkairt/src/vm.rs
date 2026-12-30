@@ -4166,12 +4166,17 @@ impl VM {
                             (Value::Int(x), Value::Float(y)) => Value::Float((x as f64) + y),
                             (Value::Float(x), Value::Int(y)) => Value::Float(x + (y as f64)),
                             (Value::Float(x), Value::Float(y)) => Value::Float(x + y),
-                            _ => {
-                                return TaskRunOutcome::Errored(trace(
+                            (a, b) => match concat_strings(&a, &b) {
+                                Some(joined) => joined,
+                                None => return TaskRunOutcome::Errored(trace(
                                     self,
-                                    RuntimeError::new("Add expects numbers"),
-                                ))
-                            }
+                                    RuntimeError::new(&format!(
+                                        "Add expects two numbers or two Strings, found {} and {}",
+                                        runtime_value_kind(&a),
+                                        runtime_value_kind(&b)
+                                    )),
+                                )),
+                            },
                         },
                         Instruction::Sub => match (a, b) {
                             (Value::Int(x), Value::Int(y)) => Value::Int(x.wrapping_sub(y)),
@@ -4506,17 +4511,28 @@ impl VM {
                                     ))
                                 }
                             },
-                            _ => {
-                                return TaskRunOutcome::Errored(trace(
-                                    self,
-                                    RuntimeError::new("Field access expects record"),
-                                ))
-                            }
+                            other => match builtin_length(other, &name) {
+                                Some(len) => len,
+                                None => {
+                                    return TaskRunOutcome::Errored(trace(
+                                        self,
+                                        RuntimeError::new(&format!(
+                                            "Field access expects record, found {} (.{})",
+                                            other.type_name(),
+                                            name
+                                        )),
+                                    ))
+                                }
+                            },
                         },
-                        _ => {
+                        other => {
                             return TaskRunOutcome::Errored(trace(
                                 self,
-                                RuntimeError::new("Field access expects record"),
+                                RuntimeError::new(&format!(
+                                    "Field access expects record, found {} (.{})",
+                                    runtime_value_kind(&other),
+                                    name
+                                )),
                             ))
                         }
                     };
@@ -16220,6 +16236,37 @@ fn url_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+/// `String + String` concatenation for the `Add` instruction.
+fn concat_strings(left: &Value, right: &Value) -> Option<Value> {
+    match (left, right) {
+        (Value::Obj(l), Value::Obj(r)) => match (l.as_obj(), r.as_obj()) {
+            (Obj::String(a), Obj::String(b)) => {
+                let mut joined = String::with_capacity(a.len() + b.len());
+                joined.push_str(a);
+                joined.push_str(b);
+                Some(string_value(&joined))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `.length` on lists (including JSON arrays), strings (Unicode scalar values) and buffers.
+fn builtin_length(obj: &Obj, field: &str) -> Option<Value> {
+    if field != "length" {
+        return None;
+    }
+    let len = match obj {
+        Obj::List(items) => items.borrow().len(),
+        Obj::String(text) => text.chars().count(),
+        Obj::Buffer(bytes) => bytes.len(),
+        Obj::Json(serde_json::Value::Array(items)) => items.len(),
+        _ => return None,
+    };
+    Some(Value::Int(len as i64))
 }
 
 fn json_to_value(value: serde_json::Value) -> Value {

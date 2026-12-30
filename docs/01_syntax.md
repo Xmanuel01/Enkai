@@ -123,15 +123,56 @@ fn add(a: Int, b: Int) -> Int ::
 ::fn
 ```
 
-If no return type is written, the function returns `Void`:
+If no return type is written, the checker infers it when every `return` agrees on one
+type, and otherwise treats the result as dynamic (checked at runtime). A function with no
+`return` produces nothing:
 
 ```enkai
 fn greet(name: String) ::
     line("hello " + name)
 ::fn
+
+fn twice(x: Int) ::
+    return x * 2          // inferred as Int, so twice(3) + 1 type-checks
+::fn
 ```
 
 Function parameters are immutable by default.
+
+## Strings, Lengths And Dynamic Values
+
+`+` joins two Strings. Mixing a String and a number is a type error; convert with
+`json.enkai(value)` first. Arrays, lists, JSON arrays, Strings and Buffers have `.length`
+(Strings count characters).
+
+Values from `json.parse` are dynamic: arithmetic and field access on them type-check and
+are checked when the program runs.
+
+```enkai
+let config := json.parse(text)
+let width := config.d_model * 2
+let label := config.name + "-lm"
+let layers := config.layers.length
+```
+
+## Optional Values
+
+`T?` holds a `T` or `none`. Two ways to get the `T`:
+
+```enkai
+let text := io.read_text("model_specs.json")   // String?
+
+// 1. Unwrap with `?` (a runtime error if the value is none)
+let specs := json.parse(text?)
+
+// 2. Check first: inside the block `text` is a String
+if text != none ::
+    let checked := json.parse(text)
+::if
+```
+
+`if x == none ::` narrows `x` in the `else` branch instead. Narrowing applies to bindings
+that are not `mut`.
 
 ## Conditionals
 

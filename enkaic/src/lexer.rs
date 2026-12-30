@@ -229,7 +229,30 @@ impl Lexer {
         }
 
         let len = self.line_tokens.len();
-        if len == 2 && self.line_tokens[0].kind == TokenKind::ColonColon {
+        if let Some(close_len) = self.else_continuation_close_len() {
+            // `::if else ::` / `:: else ::` / `::if else if cond ::` close the previous
+            // block and open the else branch on one line, as documented in
+            // docs/01_syntax.md.
+            let line = self.line_tokens[0].line;
+            let col = self.line_tokens[0].col;
+            if self.block_depth == 0 {
+                return Err(self.error("Block end without matching start", line, col));
+            }
+            let end = if close_len == 2 {
+                let tag = block_tag_from_token(&self.line_tokens[1].kind).unwrap_or_default();
+                TokenKind::BlockEndTagged(tag)
+            } else {
+                TokenKind::BlockEnd
+            };
+            let mut rest: Vec<Token> = self.line_tokens.drain(close_len..).collect();
+            if let Some(last) = rest.last_mut() {
+                last.kind = TokenKind::BlockStart;
+            }
+            self.line_tokens.clear();
+            self.line_tokens.push(Token::new(end, line, col));
+            self.line_tokens.append(&mut rest);
+            // One block closed and one opened: depth is unchanged.
+        } else if len == 2 && self.line_tokens[0].kind == TokenKind::ColonColon {
             if let Some(tag) = block_tag_from_token(&self.line_tokens[1].kind) {
                 let line = self.line_tokens[0].line;
                 let col = self.line_tokens[0].col;
@@ -258,6 +281,29 @@ impl Lexer {
 
         self.output.append(&mut self.line_tokens);
         Ok(())
+    }
+
+    /// For a line shaped `::<tag> else ... ::` or `:: else ... ::`, the number of
+    /// leading tokens that close the previous block (2 or 1).
+    fn else_continuation_close_len(&self) -> Option<usize> {
+        let tokens = &self.line_tokens;
+        let len = tokens.len();
+        if len < 3
+            || tokens[0].kind != TokenKind::ColonColon
+            || tokens[len - 1].kind != TokenKind::ColonColon
+        {
+            return None;
+        }
+        if len >= 4
+            && tokens[2].kind == TokenKind::Else
+            && block_tag_from_token(&tokens[1].kind).is_some()
+        {
+            return Some(2);
+        }
+        if tokens[1].kind == TokenKind::Else {
+            return Some(1);
+        }
+        None
     }
 
     fn lex_string(&mut self) -> Result<Token, LexerError> {

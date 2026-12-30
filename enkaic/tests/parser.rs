@@ -431,3 +431,15 @@ use foo.baz
     assert!(saw_pub_use);
     assert!(saw_priv_use);
 }
+
+#[test]
+fn one_line_else_continuation_parses() {
+    // docs/01_syntax.md documents `::if else ::` on one line.
+    for src in [
+        "if true ::\n    let a := 1\n::if else ::\n    let b := 2\n::else\n",
+        "if true ::\n    let a := 1\n:: else ::\n    let b := 2\n::\n",
+        "if true ::\n    let a := 1\n::if else if false ::\n    let b := 2\n::if else ::\n    let c := 3\n::else\n",
+    ] {
+        enkaic::parser::parse_module(src).unwrap_or_else(|e| panic!("{src:?}: {e:?}"));
+    }
+}
